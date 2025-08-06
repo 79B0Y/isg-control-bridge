@@ -702,3 +702,383 @@ automation:
 3. 安全审计和权限管理
 
 这些增强功能将显著提升 iSG Android Control Bridge 的实用性和完整性，使其成为真正意义上的 Android 设备全方位管理系统。
+
+# iSG 应用崩溃监控和日志抓取功能设计
+
+## 功能概述
+
+针对 iSG 应用可能出现的崩溃退出问题，设计一个实时日志监控系统，能够：
+1. 实时抓取 iSG 应用的运行日志
+2. 检测应用崩溃事件  
+3. 自动保存崩溃前后的关键日志
+4. 提供日志分析和报告功能
+
+## 技术架构设计
+
+### 1. 日志抓取模块 (LogCaptureManager)
+
+#### 1.1 实时日志监控
+```python
+# 核心功能架构
+class LogCaptureManager:
+    def __init__(self, package_name: str = "com.linknlink.app.device.isg"):
+        self.package_name = package_name
+        self.log_buffer = CircularBuffer(max_size=1000)  # 循环缓冲区
+        self.capture_active = False
+        self.logcat_process = None
+        
+    async def start_log_capture(self):
+        """启动实时日志抓取"""
+        
+    async def process_log_line(self, log_line: str):
+        """处理单条日志"""
+        
+    async def detect_crash_patterns(self, log_line: str) -> bool:
+        """检测崩溃模式"""
+```
+
+#### 1.2 日志获取策略
+- **主要方式**: `adb logcat -s {package_name}:*` - 过滤特定应用日志
+- **全系统日志**: `adb logcat` - 监控系统级崩溃信息
+- **ANR 检测**: `adb logcat -s ActivityManager:*` - 应用无响应检测
+- **内存监控**: `adb logcat -s dalvikvm:*` - 内存相关错误
+
+### 2. 崩溃检测引擎 (CrashDetector)
+
+#### 2.1 多层次崩溃检测
+
+| 检测层级 | 检测方式 | 触发条件 | 检测延迟 |
+|---------|---------|---------|---------|
+| **进程监控** | `pidof` 命令检查 | 进程 PID 消失 | 5-10秒 |
+| **日志模式** | 关键词匹配 | 崩溃日志特征 | 实时 |
+| **ANR 检测** | ActivityManager 日志 | 应用无响应 | 5-10秒 |
+| **异常退出** | 退出码检查 | 非正常退出码 | 实时 |
+
+#### 2.2 崩溃模式识别
+```yaml
+crash_patterns:
+  fatal_exceptions:
+    - "FATAL EXCEPTION"
+    - "AndroidRuntime"
+    - "Process.*crashed"
+    - "Force finishing activity"
+    
+  anr_patterns:
+    - "ANR in.*{package_name}"
+    - "Application Not Responding"
+    - "Input dispatching timed out"
+    
+  oom_patterns:
+    - "OutOfMemoryError"
+    - "GC_FOR_ALLOC freed"
+    - "Clamp target GC heap"
+    
+  native_crash:
+    - "signal 11 (SIGSEGV)"
+    - "signal 6 (SIGABRT)" 
+    - "backtrace:"
+    
+  system_errors:
+    - "ActivityManager: Process.*died"
+    - "WindowManager: App died"
+```
+
+### 3. 日志存储系统 (CrashLogStorage)
+
+#### 3.1 存储架构
+```
+logs/crashes/
+├── isg_app_crashes.db          # SQLite 数据库
+├── raw_logs/                   # 原始日志文件
+│   ├── 2024-01-15_14-30-22.log # 崩溃时间命名
+│   └── 2024-01-15_16-45-10.log
+├── analyzed/                   # 分析结果
+│   ├── crash_summary.json     # 崩溃摘要
+│   └── patterns.json          # 模式分析
+└── exports/                    # 导出文件
+    ├── crash_report_latest.html
+    └── debug_package.zip
+```
+
+#### 3.2 数据库结构
+```sql
+CREATE TABLE crash_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+    crash_type TEXT,                    -- fatal/anr/oom/native
+    package_name TEXT,
+    process_id INTEGER,
+    crash_reason TEXT,
+    log_file_path TEXT,
+    context_lines_before INTEGER,      -- 崩溃前日志行数
+    context_lines_after INTEGER,       -- 崩溃后日志行数
+    device_info TEXT,                  -- 设备信息 JSON
+    system_state TEXT,                 -- 系统状态 JSON
+    resolved BOOLEAN DEFAULT FALSE,
+    notes TEXT
+);
+
+CREATE TABLE log_patterns (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pattern TEXT UNIQUE,
+    pattern_type TEXT,                 -- warning/error/fatal
+    frequency INTEGER DEFAULT 1,
+    last_seen DATETIME,
+    description TEXT
+);
+```
+
+### 4. 智能日志保存策略
+
+#### 4.1 上下文保存规则
+```python
+# 日志保存策略配置
+CRASH_CONTEXT_CONFIG = {
+    'before_crash': {
+        'lines': 200,           # 崩溃前200行日志
+        'time_window': 300,     # 或最近5分钟的日志
+        'include_system': True, # 包含系统日志
+    },
+    'after_crash': {
+        'lines': 50,            # 崩溃后50行日志
+        'time_window': 60,      # 或崩溃后1分钟
+        'wait_time': 30,        # 等待30秒收集后续日志
+    },
+    'filtering': {
+        'noise_patterns': [     # 过滤噪音日志
+            'ActivityThread: Handling',
+            'Choreographer: Skipped',
+        ],
+        'priority_patterns': [  # 优先保存的日志
+            'ERROR',
+            'FATAL',
+            'EXCEPTION',
+            'CRASH',
+        ]
+    }
+}
+```
+
+#### 4.2 循环缓冲区实现
+```python
+class CircularLogBuffer:
+    def __init__(self, max_size: int = 1000):
+        self.max_size = max_size
+        self.buffer = deque(maxlen=max_size)
+        self.lock = asyncio.Lock()
+        
+    async def add_log(self, timestamp: float, log_line: str):
+        """添加日志到缓冲区"""
+        
+    async def get_context_logs(self, crash_time: float, 
+                             before_seconds: int = 300,
+                             after_seconds: int = 60) -> List[str]:
+        """获取崩溃前后的上下文日志"""
+```
+
+### 5. 实时监控集成
+
+#### 5.1 与现有监控系统集成
+```python
+# 在 isg_guardian.py 中集成崩溃监控
+class ISGAppGuardian:
+    def __init__(self):
+        # 现有代码...
+        self.crash_monitor = CrashMonitor(self.package_name)
+        self.log_capture = LogCaptureManager(self.package_name)
+        
+    async def start_monitoring(self):
+        # 启动应用守护
+        await self._start_app_guardian()
+        
+        # 启动日志监控
+        await self.log_capture.start_log_capture()
+        
+        # 启动崩溃检测
+        await self.crash_monitor.start_detection()
+```
+
+#### 5.2 崩溃事件处理流程
+```mermaid
+flowchart TD
+    A[检测到崩溃] --> B[立即停止日志抓取]
+    B --> C[保存崩溃前后日志]
+    C --> D[分析崩溃原因]
+    D --> E[生成崩溃报告]
+    E --> F[发送告警通知]
+    F --> G[尝试自动恢复]
+    G --> H[重启日志监控]
+    
+    C --> I[更新统计数据]
+    D --> J[模式识别]
+    E --> K[保存到数据库]
+```
+
+### 6. Home Assistant 集成
+
+#### 6.1 新增 MQTT 实体
+```yaml
+# 崩溃监控相关实体
+binary_sensor:
+  - isg_app_crash_monitor_active    # 监控是否激活
+  - isg_app_recently_crashed        # 最近是否崩溃
+
+sensor:
+  - isg_app_crash_count_today      # 今日崩溃次数
+  - isg_app_crash_count_total      # 总崩溃次数
+  - isg_app_last_crash_time        # 最后崩溃时间
+  - isg_app_uptime_hours           # 连续运行时间
+  - isg_log_buffer_usage           # 日志缓冲区使用率
+
+button:
+  - isg_export_crash_logs          # 导出崩溃日志按钮
+  - isg_clear_crash_history        # 清理崩溃历史按钮
+```
+
+#### 6.2 自动化通知示例
+```yaml
+automation:
+  - alias: "iSG应用崩溃告警"
+    trigger:
+      - platform: state
+        entity_id: binary_sensor.isg_app_recently_crashed
+        to: 'on'
+    action:
+      - service: notify.mobile_app
+        data:
+          title: "⚠️ iSG 应用崩溃检测"
+          message: "iSG 应用在 {{ now().strftime('%H:%M') }} 发生崩溃，已自动保存日志并尝试重启"
+          data:
+            actions:
+              - action: "view_crash_logs"
+                title: "查看日志"
+              - action: "export_debug"
+                title: "导出调试信息"
+```
+
+### 7. 日志分析和报告
+
+#### 7.1 崩溃统计分析
+```python
+class CrashAnalyzer:
+    def generate_crash_summary(self, time_range: str = "7d") -> Dict:
+        """生成崩溃摘要报告"""
+        return {
+            'total_crashes': int,
+            'crash_by_type': Dict[str, int],
+            'crash_frequency': Dict[str, int],  # 按小时统计
+            'top_crash_reasons': List[str],
+            'stability_trend': List[float],      # 稳定性趋势
+            'recommendations': List[str]         # 修复建议
+        }
+```
+
+#### 7.2 HTML 报告生成
+```html
+<!-- 崩溃报告模板 -->
+<div class="crash-report">
+    <h2>iSG 应用崩溃分析报告</h2>
+    <div class="summary-stats">
+        <div class="stat-card">
+            <h3>总崩溃次数</h3>
+            <span class="stat-number">{{ total_crashes }}</span>
+        </div>
+        <div class="stat-card">
+            <h3>平均运行时间</h3>
+            <span class="stat-number">{{ avg_uptime }}</span>
+        </div>
+    </div>
+    
+    <div class="crash-timeline">
+        <!-- 崩溃时间轴 -->
+    </div>
+    
+    <div class="log-snippets">
+        <!-- 关键日志片段 -->
+    </div>
+</div>
+```
+
+### 8. 命令行工具扩展
+
+#### 8.1 isg-cli 命令扩展
+```bash
+# 崩溃监控相关命令
+isg-cli crash status                    # 查看监控状态
+isg-cli crash start                     # 启动崩溃监控
+isg-cli crash stop                      # 停止崩溃监控
+isg-cli crash logs --last=5            # 查看最近5次崩溃日志
+isg-cli crash export --date=2024-01-15 # 导出指定日期的崩溃数据
+isg-cli crash analyze --period=7d      # 分析最近7天的崩溃模式
+isg-cli crash clean --older-than=30d   # 清理30天前的旧日志
+```
+
+#### 8.2 实时日志查看
+```bash
+# 实时查看 iSG 应用日志
+isg-cli logs follow --app=isg --filter=ERROR,WARN
+
+# 查看特定时间段的日志
+isg-cli logs view --from="2024-01-15 14:30" --to="2024-01-15 15:00"
+
+# 搜索日志内容
+isg-cli logs search --pattern="OutOfMemoryError" --days=7
+```
+
+### 9. 性能考虑
+
+#### 9.1 资源使用优化
+- **内存控制**: 循环缓冲区限制内存使用
+- **CPU 优化**: 异步处理避免阻塞主程序
+- **磁盘管理**: 自动清理旧日志，压缩存储
+- **网络优化**: 批量发送 MQTT 消息
+
+#### 9.2 配置选项
+```yaml
+# crash_monitor 配置
+crash_monitor:
+  enabled: true
+  log_capture:
+    buffer_size: 1000           # 缓冲区大小
+    capture_all_apps: false     # 是否捕获所有应用日志
+    filter_noise: true          # 过滤噪音日志
+    max_line_length: 1000       # 单行日志最大长度
+    
+  detection:
+    check_interval: 5           # 进程检查间隔(秒)
+    crash_cooldown: 30          # 崩溃检测冷却时间(秒)
+    max_crashes_per_hour: 10    # 每小时最大崩溃次数
+    
+  storage:
+    max_crash_logs: 50          # 最大保存崩溃日志数
+    log_retention_days: 30      # 日志保留天数
+    auto_cleanup: true          # 自动清理
+    compress_old_logs: true     # 压缩旧日志
+    
+  notifications:
+    mqtt_enabled: true          # MQTT 通知
+    immediate_alert: true       # 立即告警
+    daily_summary: true         # 每日摘要
+```
+
+### 10. 实施计划
+
+#### Phase 1: 基础功能 (1-2周)
+1. 实现日志抓取管理器
+2. 基础崩溃检测逻辑
+3. 循环缓冲区和日志保存
+4. 与守护进程集成
+
+#### Phase 2: 高级分析 (2-3周)
+1. 崩溃模式识别
+2. 数据库存储系统
+3. 统计分析功能
+4. HTML 报告生成
+
+#### Phase 3: 集成完善 (1-2周)
+1. Home Assistant 实体注册
+2. 命令行工具扩展
+3. 自动化通知配置
+4. 性能优化和测试
+
+这个崩溃监控系统将显著提升 iSG 应用的稳定性监控能力，帮助快速定位和解决崩溃问题，同时为系统优化提供数据支持。
